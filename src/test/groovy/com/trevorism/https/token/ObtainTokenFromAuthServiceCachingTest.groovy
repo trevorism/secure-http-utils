@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import static org.junit.jupiter.api.Assertions.assertEquals
 import static org.junit.jupiter.api.Assertions.assertNotEquals
 import static org.junit.jupiter.api.Assertions.assertThrows
+import static org.junit.jupiter.api.Assertions.assertTrue
 
 class ObtainTokenFromAuthServiceCachingTest {
 
@@ -21,18 +22,23 @@ class ObtainTokenFromAuthServiceCachingTest {
     void testConcurrentCallersShareOneTokenRequest() {
         String clientId = uniqueClientId()
         HttpClient slowAuth = authReturning { Thread.sleep(200); jwtExpiringAt(Instant.now().plusSeconds(900)) }
-        CountDownLatch start = new CountDownLatch(1)
 
-        List<String> tokens = Executors.newVirtualThreadPerTaskExecutor().withCloseable { executor ->
-            List futures = (1..40).collect {
-                executor.submit({ start.await(); strategyFor(clientId, slowAuth).getToken() } as Callable<String>)
-            }
-            start.countDown()
-            futures*.get()
-        }
+        List outcomes = callConcurrently(40) { strategyFor(clientId, slowAuth).getToken() }
 
         assertEquals(1, tokenRequests.get())
-        assertEquals(1, tokens.unique().size())
+        assertEquals(1, outcomes.unique().size())
+        assertTrue(outcomes.first() instanceof String)
+    }
+
+    @Test
+    void testConcurrentCallersShareOneFailedTokenRequest() {
+        String clientId = uniqueClientId()
+        HttpClient failingAuth = authReturning { Thread.sleep(200); throw new IllegalStateException("auth unavailable") }
+
+        List outcomes = callConcurrently(40) { strategyFor(clientId, failingAuth).getToken() }
+
+        assertEquals(1, tokenRequests.get())
+        assertTrue(outcomes.every { it instanceof InvalidTokenCredentialsException })
     }
 
     @Test
@@ -103,6 +109,24 @@ class ObtainTokenFromAuthServiceCachingTest {
         ObtainTokenFromAuthService strategy = strategyFor(uniqueClientId(), authReturning { "" })
 
         assertThrows(InvalidTokenCredentialsException, () -> strategy.getToken())
+    }
+
+    private static List callConcurrently(int callers, Closure<String> call) {
+        CountDownLatch start = new CountDownLatch(1)
+        Executors.newVirtualThreadPerTaskExecutor().withCloseable { executor ->
+            List futures = (1..callers).collect {
+                executor.submit({
+                    start.await()
+                    try {
+                        call()
+                    } catch (RuntimeException failure) {
+                        failure
+                    }
+                } as Callable)
+            }
+            start.countDown()
+            futures*.get()
+        }
     }
 
     private HttpClient authReturning(Closure<String> respond) {

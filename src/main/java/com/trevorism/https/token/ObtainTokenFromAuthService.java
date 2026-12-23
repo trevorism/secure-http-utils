@@ -10,6 +10,8 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 
 public abstract class ObtainTokenFromAuthService implements ObtainTokenStrategy {
@@ -33,13 +35,43 @@ public abstract class ObtainTokenFromAuthService implements ObtainTokenStrategy 
         if (issued != null && issued.isUsable()) {
             return issued.value();
         }
+        return awaitRefresh(slot, clientId, clientSecret).value();
+    }
+
+    private IssuedToken awaitRefresh(TokenSlot slot, String clientId, String clientSecret) {
+        CompletableFuture<IssuedToken> refresh;
+        boolean leader;
         synchronized (slot) {
-            issued = slot.current;
-            if (issued == null || !issued.isUsable()) {
-                issued = issue(fetchToken(clientId, clientSecret));
-                slot.current = issued;
+            IssuedToken issued = slot.current;
+            if (issued != null && issued.isUsable()) {
+                return issued;
             }
-            return issued.value();
+            leader = slot.refresh == null;
+            if (leader) {
+                slot.refresh = new CompletableFuture<>();
+            }
+            refresh = slot.refresh;
+        }
+        if (leader) {
+            try {
+                IssuedToken issued = issue(fetchToken(clientId, clientSecret));
+                slot.current = issued;
+                refresh.complete(issued);
+            } catch (Throwable failure) {
+                refresh.completeExceptionally(failure);
+            } finally {
+                synchronized (slot) {
+                    slot.refresh = null;
+                }
+            }
+        }
+        try {
+            return refresh.join();
+        } catch (CompletionException e) {
+            if (e.getCause() instanceof RuntimeException failure) {
+                throw failure;
+            }
+            throw e;
         }
     }
 
@@ -83,6 +115,7 @@ public abstract class ObtainTokenFromAuthService implements ObtainTokenStrategy 
 
     private static final class TokenSlot {
         private volatile IssuedToken current;
+        private CompletableFuture<IssuedToken> refresh;
     }
 
     private record IssuedToken(String value, Instant refreshAt) {
