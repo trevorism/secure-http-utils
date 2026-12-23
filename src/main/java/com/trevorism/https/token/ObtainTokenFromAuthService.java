@@ -1,32 +1,46 @@
 package com.trevorism.https.token;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 import com.trevorism.http.HttpClient;
-import java.util.Timer;
-import java.util.TimerTask;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 public abstract class ObtainTokenFromAuthService implements ObtainTokenStrategy {
 
-    private static final int FIFTEEN_MINUTES_MILLIS = 1000 * 60 * 15;
     private static final String TOKEN_ENDPOINT = "https://auth.trevorism.com/token";
+    private static final Duration REFRESH_AHEAD_OF_EXPIRY = Duration.ofMinutes(1);
+    private static final Duration LIFETIME_WHEN_EXPIRY_UNREADABLE = Duration.ofMinutes(10);
+    private static final Map<String, TokenSlot> SLOTS_BY_CLIENT_ID = new ConcurrentHashMap<>();
 
-    private final Timer timer;
-    private final Gson gson;
+    private final Gson gson = new Gson();
     private HttpClient httpClient;
 
-    private String token;
-
-    public ObtainTokenFromAuthService() {
-        this.gson = new Gson();
-        this.timer = new Timer("token", true);
-    }
-
     public String getToken() {
-        if (token == null) {
-            timer.schedule(new ExpireToken(), FIFTEEN_MINUTES_MILLIS);
-            token = fetchToken();
+        String clientId = getClientId();
+        String clientSecret = getClientSecret();
+        if (clientId == null || clientSecret == null) {
+            throw new InvalidTokenCredentialsException();
         }
-        return token;
+        TokenSlot slot = SLOTS_BY_CLIENT_ID.computeIfAbsent(clientId, id -> new TokenSlot());
+        IssuedToken issued = slot.current;
+        if (issued != null && issued.isUsable()) {
+            return issued.value();
+        }
+        synchronized (slot) {
+            issued = slot.current;
+            if (issued == null || !issued.isUsable()) {
+                issued = issue(fetchToken(clientId, clientSecret));
+                slot.current = issued;
+            }
+            return issued.value();
+        }
     }
 
     @Override
@@ -34,31 +48,46 @@ public abstract class ObtainTokenFromAuthService implements ObtainTokenStrategy 
         this.httpClient = client;
     }
 
-    private String fetchToken() {
-        String clientId = getClientId();
-        String clientSecret = getClientSecret();
-
-        if(clientId == null || clientSecret == null){
+    private String fetchToken(String clientId, String clientSecret) {
+        String json = gson.toJson(new TokenRequest(clientId, clientSecret));
+        String token;
+        try {
+            token = httpClient.post(TOKEN_ENDPOINT, json);
+        } catch (Exception e) {
+            throw new InvalidTokenCredentialsException(e);
+        }
+        if (token == null || token.isBlank()) {
             throw new InvalidTokenCredentialsException();
         }
+        return token;
+    }
 
-        TokenRequest tokenRequest = new TokenRequest(clientId, clientSecret);
+    private IssuedToken issue(String token) {
+        Instant refreshAt = readExpiry(token)
+                .map(expiry -> expiry.minus(REFRESH_AHEAD_OF_EXPIRY))
+                .orElseGet(() -> Instant.now().plus(LIFETIME_WHEN_EXPIRY_UNREADABLE));
+        return new IssuedToken(token, refreshAt);
+    }
 
-        String json = gson.toJson(tokenRequest);
+    private Optional<Instant> readExpiry(String token) {
         try {
-            return httpClient.post(TOKEN_ENDPOINT, json);
-        }catch(Exception e){
-            throw new InvalidTokenCredentialsException(e);
+            String payload = new String(Base64.getUrlDecoder().decode(token.split("\\.")[1]), StandardCharsets.UTF_8);
+            return Optional.of(Instant.ofEpochSecond(gson.fromJson(payload, JsonObject.class).get("exp").getAsLong()));
+        } catch (RuntimeException e) {
+            return Optional.empty();
         }
     }
 
     protected abstract String getClientId();
     protected abstract String getClientSecret();
 
-    private class ExpireToken extends TimerTask {
-        @Override
-        public void run() {
-            token = null;
+    private static final class TokenSlot {
+        private volatile IssuedToken current;
+    }
+
+    private record IssuedToken(String value, Instant refreshAt) {
+        boolean isUsable() {
+            return Instant.now().isBefore(refreshAt);
         }
     }
 }
